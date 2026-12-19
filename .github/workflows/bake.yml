@@ -100,6 +100,16 @@ on:
         description: "Generate SBOM attestation for the build"
         required: false
         default: false
+      github-attest:
+        type: boolean
+        description: "Generate a GitHub artifact attestation for the images"
+        required: false
+        default: false
+      github-attest-push-to-registry:
+        type: boolean
+        description: "Also publish GitHub artifact attestations to the image registry"
+        required: false
+        default: false
       set:
         type: string
         description: "List of targets values to override (eg. targetpattern.key=value)"
@@ -357,6 +367,8 @@ jobs:
           INPUT_OUTPUT: ${{ inputs.output }}
           INPUT_PUSH: ${{ inputs.push }}
           INPUT_REGISTRY-LOGIN: ${{ inputs.registry-login }}
+          INPUT_GITHUB-ATTEST: ${{ inputs.github-attest }}
+          INPUT_GITHUB-ATTEST-PUSH-TO-REGISTRY: ${{ inputs.github-attest-push-to-registry }}
           INPUT_SBOM: ${{ inputs.sbom }}
           INPUT_SET: ${{ inputs.set }}
           INPUT_SIGN: ${{ inputs.sign }}
@@ -394,6 +406,8 @@ jobs:
             const inpOutput = core.getInput('output');
             const inpPush = core.getBooleanInput('push');
             const inpRegistryLogin = core.getInput('registry-login');
+            const inpGitHubAttest = core.getBooleanInput('github-attest');
+            const inpGitHubAttestPushToRegistry = core.getBooleanInput('github-attest-push-to-registry');
             const inpSbom = core.getBooleanInput('sbom');
             const inpSet = Util.getInputList('set', {ignoreComma: true, quote: false});
             const inpSign = core.getInput('sign');
@@ -464,6 +478,18 @@ jobs:
             }
 
             const metaImages = MetaImages.resolve(inpMetaImages);
+            if (inpGitHubAttest && (inpOutput !== 'image' || !inpPush)) {
+              core.setFailed('GitHub artifact attestations require image output and push to be enabled');
+              return;
+            }
+            if (inpGitHubAttest && metaImages.length === 0) {
+              core.setFailed('GitHub artifact attestations require at least one meta-image');
+              return;
+            }
+            if (inpGitHubAttestPushToRegistry && !inpGitHubAttest) {
+              core.setFailed('github-attest must be enabled when github-attest-push-to-registry is true');
+              return;
+            }
             let buildOutput = BuildOutput.resolve({
               output: inpOutput,
               images: metaImages,
@@ -1357,6 +1383,8 @@ jobs:
       digest: ${{ steps.manifest.outputs.digest || steps.artifact.outputs.artifact-digest }}
       output-type: ${{ inputs.output }}
       signed: ${{ needs.prepare.outputs.sign }}
+      attest-matrix: ${{ steps.prepare-attest.outputs.matrix }}
+      sbom-artifact-id: ${{ steps.upload-sboms.outputs.artifact-id }}
     needs:
       - registry-identities
       - prepare
@@ -1557,7 +1585,7 @@ jobs:
               return;
             }
             
-            let digest;
+            const images = [];
             for (const imageName of inpImageNames) {
               const tags = [];
               for (const tag of inpTagNames) {
@@ -1574,12 +1602,13 @@ jobs:
                   core.setFailed('Failed to create manifest, no digest returned');
                   return;
                 }
-                digest = result.digest;
+                images.push({imageName, imageDigest: result.digest});
                 core.info(`Manifest created: ${imageName}@${result.digest}`);
               }
             }
-            if (digest) {
-              core.setOutput('digest', digest);
+            if (images.length) {
+              core.setOutput('digest', images.at(-1).imageDigest);
+              core.setOutput('images', JSON.stringify(images));
             }
       -
         name: Merge artifacts
@@ -1613,3 +1642,235 @@ jobs:
               }
               core.setOutput('cosign-verify-commands', verifyCommands.join('\n'));
             }
+      -
+        name: Prepare GitHub attestations
+        id: prepare-attest
+        if: ${{ inputs.github-attest }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          INPUT_IMAGES: ${{ steps.manifest.outputs.images }}
+          INPUT_SBOM: ${{ inputs.sbom }}
+          INPUT_SBOM-DIR: ${{ runner.temp }}/github-attest-sbom
+        with:
+          script: |
+            const fs = require('fs/promises');
+            const path = require('path');
+            const {randomUUID} = require('crypto');
+            const images = JSON.parse(core.getInput('images', {required: true}));
+            if (!images.length || images.some(i => !i.imageName || !/^sha256:[a-f0-9]{64}$/.test(i.imageDigest))) {
+              throw new Error('Expected image names and SHA-256 digests for GitHub attestations');
+            }
+            const sbomDir = core.getInput('sbom-dir');
+            const withSbom = core.getBooleanInput('sbom');
+            if (withSbom) {
+              await fs.mkdir(sbomDir, {recursive: true});
+              core.setOutput('artifact-name', `github-attest-sbom-${randomUUID()}`);
+            }
+
+            async function extract(ref) {
+              // Only the index links each image manifest to its BuildKit attestations.
+              const inspect = async (...args) => {
+                const {stdout} = await exec.getExecOutput('docker',
+                  ['buildx', 'imagetools', 'inspect', ...args, ref], {silent: true});
+                return JSON.parse(stdout);
+              };
+              const index = await inspect('--raw');
+              const manifests = index.manifests?.filter(({platform: p}) =>
+                p?.os && p.architecture && p.os !== 'unknown' && p.architecture !== 'unknown');
+              if (!manifests?.length) throw new Error(`No platform manifests for ${ref}`);
+              const sboms = await inspect('--format', '{{ json .SBOM }}');
+              const entries = [];
+              const seen = new Set();
+              for (const {digest, platform: {os, architecture, variant}} of manifests) {
+                // Buildx normalizes default variants before indexing the SBOM map.
+                const base = `${os}/${architecture}`;
+                const platform = variant ? `${base}/${variant}` : base;
+                let key = platform;
+                if (!sboms[key]) {
+                  if (architecture === 'arm64' && variant === 'v8' ||
+                      architecture === 'amd64' && variant === 'v1') key = base;
+                  if (architecture === 'arm' && !variant) key = `${base}/v7`;
+                }
+                const sbom = (manifests.length === 1 ? sboms.SPDX : undefined) ?? sboms[key]?.SPDX;
+                if (seen.has(key) || !sbom?.spdxVersion || !sbom?.SPDXID) {
+                  throw new Error(`Missing or ambiguous SPDX SBOM for ${ref} (${platform})`);
+                }
+                seen.add(key);
+                const sbomPath = `${randomUUID()}.spdx.json`;
+                await fs.writeFile(path.join(sbomDir, sbomPath), JSON.stringify(sbom));
+                entries.push({platformDigest: digest, platform, sbomPath});
+              }
+              return entries;
+            }
+
+            const include = [];
+            const byDigest = new Map();
+            for (const image of images) {
+              const {imageName, imageDigest} = image;
+              if (!withSbom) {
+                include.push({...image, primary: true});
+                continue;
+              }
+              if (!byDigest.has(imageDigest)) {
+                byDigest.set(imageDigest, await extract(`${imageName}@${imageDigest}`));
+              }
+              byDigest.get(imageDigest).forEach((entry, i) =>
+                include.push({...image, ...entry, primary: i === 0}));
+            }
+            if (include.length > 256) {
+              core.setFailed(`GitHub artifact attestation matrix exceeds the 256-job limit: ${include.length}`);
+              return;
+            }
+            core.setOutput('matrix', JSON.stringify({include}));
+      -
+        name: Upload SPDX documents
+        id: upload-sboms
+        if: ${{ inputs.github-attest && inputs.sbom }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.prepare-attest.outputs.artifact-name }}
+          path: ${{ runner.temp }}/github-attest-sbom
+          if-no-files-found: error
+
+  attest:
+    if: ${{ inputs.github-attest }}
+    needs:
+      - finalize
+      - registry-identities
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: ${{ inputs.fail-fast }}
+      matrix: ${{ fromJSON(needs.finalize.outputs.attest-matrix) }}
+    env:
+      REGISTRY_AUTHS_PRESENT: ${{ secrets.registry-auths != '' }}
+    steps:
+      -
+        name: Download SPDX documents
+        if: ${{ inputs.sbom }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.finalize.outputs.sbom-artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/github-attest-sbom
+      -
+        name: Configure AWS credentials
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.aws-ecr-enabled == 'true' }}
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ needs.registry-identities.outputs.aws-ecr-role-to-assume }}
+          aws-region: ${{ needs.registry-identities.outputs.aws-ecr-region }}
+      -
+        name: Login to Amazon ECR
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.aws-ecr-enabled == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          AWS_ACCOUNT_IDS: ${{ needs.registry-identities.outputs.aws-ecr-account-ids }}
+        with:
+          registry-auth: |
+            - registry: ${{ needs.registry-identities.outputs.aws-ecr-registry }}
+      -
+        name: Authenticate to Google Cloud
+        id: gcp-wif-auth
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.gcp-wif-enabled == 'true' }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          access_token_lifetime: ${{ format('{0}s', needs.registry-identities.outputs.gcp-wif-expires-in || '3600') }}
+          workload_identity_provider: ${{ needs.registry-identities.outputs.gcp-wif-workload-identity-provider }}
+          service_account: ${{ needs.registry-identities.outputs.gcp-wif-service-account }}
+          project_id: ${{ needs.registry-identities.outputs.gcp-wif-project-id }}
+          create_credentials_file: false
+          export_environment_variables: false
+      -
+        name: Login to Google Artifact Registry
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.gcp-wif-enabled == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry-auth: |
+            - registry: ${{ needs.registry-identities.outputs.gcp-wif-registry }}
+              username: oauth2accesstoken
+              password: ${{ steps.gcp-wif-auth.outputs.access_token }}
+      -
+        name: Login to Docker Hub with OIDC
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.dockerhub-oidc-enabled == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ needs.registry-identities.outputs.dockerhub-oidc-connection-id }}
+          DOCKERHUB_OIDC_EXPIREIN: ${{ needs.registry-identities.outputs.dockerhub-oidc-expires-in || '3600' }}
+        with:
+          registry-auth: |
+            - registry: ${{ needs.registry-identities.outputs.dockerhub-oidc-registry }}
+              username: ${{ needs.registry-identities.outputs.dockerhub-oidc-username }}
+              scope: ${{ needs.registry-identities.outputs.dockerhub-oidc-scope }}
+      -
+        name: Authenticate to Azure
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.azure-acr-enabled == 'true' }}
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ needs.registry-identities.outputs.azure-acr-client-id }}
+          tenant-id: ${{ needs.registry-identities.outputs.azure-acr-tenant-id }}
+          subscription-id: ${{ needs.registry-identities.outputs.azure-acr-subscription-id }}
+      -
+        name: Login to Azure Container Registry
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.azure-acr-enabled == 'true' }}
+        env:
+          ACR_REGISTRY: ${{ needs.registry-identities.outputs.azure-acr-registry }}
+          AZURE_CORE_OUTPUT: none
+        run: az acr login --name "${ACR_REGISTRY%.azurecr.io}"
+      -
+        name: Set up chainctl
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.chainguard-enabled == 'true' }}
+        uses: chainguard-dev/setup-chainctl@bfe7503a12660737d9d66d02d2610a399d804316 # v0.6.0
+        with:
+          identity: ${{ needs.registry-identities.outputs.chainguard-identity }}
+          apk-host: ${{ needs.registry-identities.outputs.chainguard-apk-host }}
+          libraries-host: ${{ needs.registry-identities.outputs.chainguard-libraries-host }}
+      -
+        name: Authenticate to JFrog
+        id: jfrog-auth
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.jfrog-enabled == 'true' }}
+        uses: jfrog/setup-jfrog-cli@49e6499259d3300095fb184a0f6c137d1d56693b # v5.3.6
+        env:
+          JF_URL: ${{ needs.registry-identities.outputs.jfrog-url }}
+        with:
+          oidc-provider-name: ${{ needs.registry-identities.outputs.jfrog-oidc-provider-name }}
+          oidc-audience: ${{ needs.registry-identities.outputs.jfrog-oidc-audience }}
+          disable-job-summary: true
+          disable-auto-build-publish: true
+          disable-auto-evidence-collection: true
+      -
+        name: Login to JFrog registry
+        if: ${{ inputs.github-attest-push-to-registry && needs.registry-identities.outputs.jfrog-enabled == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKER_LOGIN_SCOPE_DISABLED: true
+        with:
+          registry-auth: |
+            - registry: ${{ needs.registry-identities.outputs.jfrog-registry }}
+              username: ${{ steps.jfrog-auth.outputs.oidc-user }}
+              password: ${{ steps.jfrog-auth.outputs.oidc-token }}
+      -
+        name: Login to registry
+        if: ${{ inputs.github-attest-push-to-registry && env.REGISTRY_AUTHS_PRESENT == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry-auth: ${{ secrets.registry-auths }}
+        env:
+          DOCKER_LOGIN_SCOPE_DISABLED: true
+      -
+        name: Generate GitHub artifact attestation
+        if: ${{ matrix.primary }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ matrix.imageName }}
+          subject-digest: ${{ matrix.imageDigest }}
+          push-to-registry: ${{ inputs.github-attest-push-to-registry }}
+      -
+        name: Generate GitHub SBOM attestation
+        if: ${{ inputs.sbom }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ matrix.imageName }}
+          subject-digest: ${{ matrix.platformDigest }}
+          sbom-path: ${{ runner.temp }}/github-attest-sbom/${{ matrix.sbomPath }}
+          push-to-registry: ${{ inputs.github-attest-push-to-registry }}

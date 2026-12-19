@@ -252,6 +252,8 @@ jobs:
 | `registry-identities`     | YAML     |                                       | Keyless registry identity configuration. See [Registry identities](#registry-identities).                                                                                                                                                                                                                      |
 | `registry-login`          | String   | `auto`                                | [Login to registry](#registry-login) before build (one of `auto`, `true` or `false`)                                                                                                                                                                                                                           |
 | `sbom`                    | Bool     | `false`                               | Generate [SBOM](https://docs.docker.com/build/attestations/sbom/) attestation for the build                                                                                                                                                                                                                    |
+| `github-attest`            | Bool     | `false`                               | Generate GitHub artifact attestations for the pushed images; when `sbom` is enabled, also attest each platform's SBOM                                                                                                                                                                                          |
+| `github-attest-push-to-registry` | Bool | `false`                          | Also publish each GitHub artifact attestation to the image registry; requires `github-attest`                                                                                                                                                                                                                 |
 | `shm-size`                | String   |                                       | Size of [`/dev/shm`](https://docs.docker.com/engine/reference/commandline/buildx_build/#shm-size) (e.g., `2g`)                                                                                                                                                                                                 |
 | `sign`                    | String   | `auto`                                | Sign attestation manifest for `image` output or artifacts for `local` output, can be one of `auto`, `true` or `false`. The `auto` mode will enable signing if `push` is enabled for pushing the `image` or if `artifact-upload` is enabled for uploading the `local` build output as GitHub Artifact           |
 | `source-date-epoch`       | String   |                                       | Reproducible timestamp: `commit` or a non-negative Unix timestamp. See [Reproducible timestamps](#reproducible-timestamps).                                                                                                                                                                                    |
@@ -289,6 +291,54 @@ with `builder-outputs: ${{ toJSON(needs.<job_id>.outputs) }}`.
 | `digest`                 | String | Digest of the image pushed or artifact uploaded                              |
 | `output-type`            | String | Output type selected for the workflow (`image` or `local`)                   |
 | `signed`                 | Bool   | Whether attestation manifests or local artifacts were signed                 |
+
+### GitHub artifact attestations
+
+Set `github-attest: true` to generate a GitHub artifact attestation for all
+resolved `meta-images`. When `sbom: true`, the workflow extracts the SPDX SBOM
+for each platform from the pushed image and creates a separate SBOM attestation
+using `sbom-path`.
+
+Both `build.yml` and `bake.yml` require `output: image` and `push: true`
+when `github-attest` is enabled. Grant `attestations: write` and `id-token: write`
+to the calling job. The provenance subject is the published image index; each
+SBOM subject is the corresponding platform manifest. A missing SBOM fails the
+workflow when `sbom: true`.
+
+To publish attestations to the registry, use fully qualified image names and
+set `github-attest-push-to-registry: true`. The attestation job logs in again
+using the configured registry identity or `registry-auths` secret. For
+organization-owned repositories, `actions/attest` also creates a
+[storage record](https://github.com/actions/attest#artifact-metadata-storage-records)
+when publishing provenance to the registry. Grant `artifact-metadata: write`
+to the calling job to allow this.
+
+```yaml
+jobs:
+  build:
+    uses: docker/github-builder/.github/workflows/build.yml@v1
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write # create storage records when publishing provenance
+      packages: write # push the image to GHCR with GITHUB_TOKEN
+    with:
+      output: image
+      push: true
+      sbom: true
+      meta-images: ghcr.io/OWNER/IMAGE
+      github-attest: true
+      github-attest-push-to-registry: true
+    secrets:
+      registry-auths: |
+        - registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+```
+
+Omit `github-attest-push-to-registry` and `artifact-metadata: write` to
+publish the GitHub attestations only to GitHub.
 
 ## Bake reusable workflow
 
@@ -368,6 +418,8 @@ jobs:
 | `registry-identities`     | YAML   |                                       | Keyless registry identity configuration. See [Registry identities](#registry-identities).                                                                                                                                                                                                            |
 | `registry-login`          | String | `auto`                                | [Login to registry](#registry-login) before build (one of `auto`, `true` or `false`)                                                                                                                                                                                                                 |
 | `sbom`                    | Bool   | `false`                               | Generate [SBOM](https://docs.docker.com/build/attestations/sbom/) attestation for the build                                                                                                                                                                                                          |
+| `github-attest`            | Bool   | `false`                               | Generate GitHub artifact attestations for the pushed images; when `sbom` is enabled, also attest each platform's SBOM                                                                                                                                                                                          |
+| `github-attest-push-to-registry` | Bool | `false`                           | Also publish each GitHub artifact attestation to the image registry; requires `github-attest`                                                                                                                                                                                                                 |
 | `set`                     | List   |                                       | List of [target values to override](https://docs.docker.com/engine/reference/commandline/buildx_bake/#set) (e.g., `targetpattern.key=value`)                                                                                                                                                         |
 | `sign`                    | String | `auto`                                | Sign attestation manifest for `image` output or artifacts for `local` output, can be one of `auto`, `true` or `false`. The `auto` mode will enable signing if `push` is enabled for pushing the `image` or if `artifact-upload` is enabled for uploading the `local` build output as GitHub Artifact |
 | `source-date-epoch`       | String |                                       | Reproducible timestamp: `commit` or a non-negative Unix timestamp. See [Reproducible timestamps](#reproducible-timestamps).                                                                                                                                                                          |
